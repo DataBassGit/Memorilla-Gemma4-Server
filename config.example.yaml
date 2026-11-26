@@ -31,9 +31,9 @@ decoder:
   mmproj_file: null        # e.g. mmproj-BF16.gguf (leave null with mmproj: null to disable vision)
   mmproj_use_gpu: true
   # Optional overrides (default: native mmproj metadata; n_ubatch defaults to n_batch when mmproj is set):
-  # n_ubatch: null
-  # image_min_tokens: null
-  # image_max_tokens: null
+  # n_ubatch: null           # null = matches n_batch when mmproj is set (required for non-causal vision)
+  # image_min_tokens: null   # null = native mmproj default (e.g. 70)
+  # image_max_tokens: null   # null = native mmproj default (e.g. 1120)
   llama_lib_dir: null      # folder holding llama.dll / libllama.so from a llama.cpp GPU build of the same
                            # version as your llama-cpp-python; null = the library inside llama-cpp-python
   llama_dll_dirs: []       # extra folders with libraries that build depends on (for example a ROCm runtime)
