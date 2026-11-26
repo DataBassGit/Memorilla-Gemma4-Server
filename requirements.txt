@@ -1,0 +1,22 @@
+# The server itself
+fastapi>=0.110
+uvicorn>=0.29
+PyYAML>=6.0
+numpy>=1.26
+huggingface_hub>=1.5.0,<2.0.0
+
+# Models. If you run the server from the training environment of Memorilla-Gemma4-StrixHalo,
+# everything below is already installed.
+torch>=2.4.0
+transformers>=5.0.0
+accelerate>=1.0.0
+safetensors>=0.8.0
+memorilla @ git+https://github.com/snap-stanford/memorilla.git
+# Needed by apply_gemma4_patch.py when it hooks into memorilla
+datasets>=4.0.0,<5.0.0
+pyarrow>=24.0.0
+filelock>=3.12.0
+
+# Optional, for decoder.backend: llama_cpp. The plain package is enough; the GPU comes from the llama.cpp
+# release you point decoder.llama_lib_dir at (README, "The llama.cpp backend").
+# llama-cpp-python==0.3.38

@@ -1,0 +1,23 @@
+# Your own settings (created from config.example.yaml on first run)
+config.yaml
+
+# Each server's own memory module and memory
+adapter/
+memory/
+servers/
+
+# Exports of personal data
+dignity_export*.jsonl
+
+# Logs
+*.log
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Editors
+.vscode/
+.idea/

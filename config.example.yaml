@@ -1,0 +1,87 @@
+# Memorilla chat server settings.
+#
+# This is the template. The server reads config.yaml, which it creates as a copy of this file the first
+# time it runs; edit that copy. Folders are relative to the config file, so a config file in another
+# folder is another server with its own memory module and its own memory.
+
+server:
+  host: 127.0.0.1          # 0.0.0.0 to accept connections from other machines
+  port: 8000               # give every server its own port
+  model_name: memorilla-gemma4   # the name /v1/models reports; requests may use any model name
+  api_key: null            # set a string to require "Authorization: Bearer <key>"
+  cors: true               # let browser-based chat front ends connect
+
+decoder:
+  # The frozen LLM. Any Gemma 4 26B-A4B fine-tune works here: a Hugging Face id or a local folder.
+  # It is downloaded into the Hugging Face cache the first time, and reused from there afterwards.
+  model: google/gemma-4-26B-A4B-it
+  loader: auto             # auto | gemma4-int4 (4-bit experts, as in training) | transformers (plain load)
+  int4_experts: true       # false loads the experts at full precision (about 50 GB)
+  vram_fraction: 0.65      # share of GPU memory this server may use; lower it to run two servers at once
+  cache_dir: null          # null = the default Hugging Face cache
+
+  # Faster generation: run the decoder in llama.cpp from a GGUF file (README, "The llama.cpp backend").
+  # `model` above is still used, for the tokenizer and chat template only; no PyTorch weights are loaded.
+  backend: transformers    # transformers (PyTorch, as in training) | llama_cpp
+  gguf: null               # path to the .gguf file, e.g. C:\models\gemma-4-26B-A4B-it-Q4_K_M.gguf
+  gguf_repo: null          # or: a Hugging Face repo and file name to fetch into the cache
+  gguf_file: null
+  mmproj: null             # path to a local mmproj .gguf, or null to fetch from HF / disable
+  mmproj_repo: null        # HF repo, or null to reuse gguf_repo (e.g. unsloth/gemma-4-26B-A4B-it-GGUF)
+  mmproj_file: null        # e.g. mmproj-BF16.gguf (leave null with mmproj: null to disable vision)
+  mmproj_use_gpu: true
+  # Optional overrides (default: native mmproj metadata; n_ubatch defaults to n_batch when mmproj is set):
+  # n_ubatch: null
+  # image_min_tokens: null
+  # image_max_tokens: null
+  llama_lib_dir: null      # folder holding llama.dll / libllama.so from a llama.cpp GPU build of the same
+                           # version as your llama-cpp-python; null = the library inside llama-cpp-python
+  llama_dll_dirs: []       # extra folders with libraries that build depends on (for example a ROCm runtime)
+  n_ctx: 16384             # llama.cpp context window, shared by the prompt and the reply
+  n_gpu_layers: -1         # -1 = every layer on the GPU
+  n_batch: 2048
+  n_threads: null
+  separate_process: true   # run llama.cpp in its own process, so its GPU runtime does not mix with PyTorch's
+  load_mode: auto          # how llama.cpp reads the file: auto | mmap | none | mlock | mmap_mlock | direct_io
+  embd_scale: 1.0          # multiplier on the memory vectors handed to llama.cpp; leave at 1.0
+
+adapter:
+  # The Memorilla memory module. It is downloaded into `dir` (not the shared cache), so that every
+  # server keeps its own copy. If `dir` already holds memory.pt, nothing is downloaded.
+  repo: DataPhreak/Memorilla-Gemma4-26B-A4B
+  revision: null
+  subfolder: null          # for repos that keep several modules in subfolders, e.g. stage3
+  dir: adapter
+
+encoder:
+  # Embeds every stored chunk and every question. Must be the encoder the memory module was trained with.
+  model: Qwen/Qwen3-Embedding-4B
+  device: auto             # auto | cuda:0 | cpu (cpu saves about 8 GB of GPU memory and is slower)
+  max_length: 8192
+  cache_dir: null
+
+memory:
+  dir: memory              # this server's memory: chunks.jsonl and embeddings.f16
+  read: true               # use stored memory when answering
+  write: true              # store each finished exchange (user message + reply)
+  ingest_history: true     # also store earlier exchanges in a request that this server has not seen
+  chunk_chars: 1500        # longer exchanges are cut into passages of about this many characters
+  max_chunks: 0            # 0 = read all stored chunks; N = only the most recent N
+  user_label: User         # chunks are written as "User: ...\nAssistant: ..."
+  assistant_label: Assistant
+
+prompt:
+  system_prompt: You are a helpful assistant.   # used when the request has no system message
+  # How much of the conversation the client sends goes into the prompt as plain text:
+  #   all   - everything, like any chat server (memory comes on top)
+  #   none  - only the latest user message; everything else must come from memory
+  #   N     - the last N exchanges
+  history: all
+  max_prompt_tokens: 8192  # oldest exchanges are dropped from the prompt (not from memory) beyond this
+
+generation:
+  max_new_tokens: 512      # when the request does not say
+  max_new_tokens_limit: 2048
+  temperature: 0.7         # when the request does not say; 0 = greedy, which is what the evaluation used
+  top_p: 0.95
+  top_k: 64
