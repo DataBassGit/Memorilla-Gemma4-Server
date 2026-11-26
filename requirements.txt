@@ -4,6 +4,8 @@ uvicorn>=0.29
 PyYAML>=6.0
 numpy>=1.26
 huggingface_hub>=1.5.0,<2.0.0
+#optional
+pillow
 
 # Models. If you run the server from the training environment of Memorilla-Gemma4-StrixHalo,
 # everything below is already installed.
