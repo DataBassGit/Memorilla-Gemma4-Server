@@ -36,11 +36,15 @@ decoder:
   # image_max_tokens: null   # null = native mmproj default (e.g. 1120)
   llama_lib_dir: null      # folder holding llama.dll / libllama.so from a llama.cpp GPU build of the same
                            # version as your llama-cpp-python; null = the library inside llama-cpp-python
-  llama_dll_dirs: []       # extra folders with libraries that build depends on (for example a ROCm runtime)
+  llama_dll_dirs: []       # YAML list of extra folders with libraries that build depends on (for example a
+                           # Windows ROCm runtime holding hipblas.dll, rocblas.dll, libhipblaslt.dll).
+                           # Must be a list of absolute paths, not a plain string:
+                           #   llama_dll_dirs:
+                           #     - 'C:\path\to\.venv\Lib\site-packages\_rocm_sdk_libraries\bin'
   n_ctx: 16384             # llama.cpp context window, shared by the prompt and the reply
   n_gpu_layers: -1         # -1 = every layer on the GPU
   n_batch: 2048
-  n_threads: null
+  n_threads: null          # null = llama.cpp default (4); set to physical/perf core count (e.g. 12) for best speed
   separate_process: true   # run llama.cpp in its own process, so its GPU runtime does not mix with PyTorch's
   load_mode: auto          # how llama.cpp reads the file: auto | mmap | none | mlock | mmap_mlock | direct_io
   embd_scale: 1.0          # multiplier on the memory vectors handed to llama.cpp; leave at 1.0
