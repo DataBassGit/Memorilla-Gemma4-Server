@@ -18,6 +18,7 @@ import importlib.util
 import os
 import signal
 import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterator
@@ -241,6 +242,10 @@ class _Decoding:
         return engine._logits(hidden[:, -1, :])[0].float().cpu()
 
     @torch.inference_mode()
+    def next_token(self, params: GenerationParams, generator) -> int:
+        return sample_token(self.next_logits(), params, generator)
+
+    @torch.inference_mode()
     def push(self, token_id: int) -> None:
         engine = self.engine
         self.current = engine.embed(torch.tensor([[token_id]], device=engine.device))
@@ -253,13 +258,33 @@ class _LlamaDecoding:
 
     def __init__(self, engine: "Engine", segments: list) -> None:
         self.llama = engine.llama
-        self.llama.start(segments)
+        self.llama.start(segments, return_logits=False)
+        self._pending_token: int | None = None
+        self._first_token = True
 
     def next_logits(self):
+        if self._pending_token is not None:
+            token = self._pending_token
+            self._pending_token = None
+            self.llama.push(token)
         return torch.from_numpy(self.llama.logits())
 
+    def next_token(self, params: GenerationParams, generator) -> int:
+        token = self._pending_token
+        self._pending_token = None
+        reset_rng = self._first_token
+        self._first_token = False
+        return self.llama.step_sample(
+            token,
+            temperature=params.temperature,
+            top_p=params.top_p,
+            top_k=params.top_k,
+            seed=params.seed,
+            reset_rng=reset_rng,
+        )
+
     def push(self, token_id: int) -> None:
-        self.llama.push(token_id)
+        self._pending_token = int(token_id)
 
 
 def resolve_gguf(decoder: dict) -> str:
@@ -351,10 +376,16 @@ def sample_token(logits, params: GenerationParams, generator) -> int:
     """Greedy at temperature 0, otherwise temperature, top-k and nucleus sampling."""
     if params.temperature is None or params.temperature <= 1e-5:
         return int(logits.argmax())
-    logits = logits / params.temperature
     if params.top_k and 0 < params.top_k < logits.numel():
-        threshold = torch.topk(logits, params.top_k).values[-1]
-        logits = logits.masked_fill(logits < threshold, float("-inf"))
+        values, indices = torch.topk(logits, params.top_k, sorted=True)
+        probs = torch.softmax(values / params.temperature, dim=-1)
+        if params.top_p is not None and params.top_p < 1.0:
+            keep = (probs.cumsum(0) - probs) < params.top_p  # always keeps the most likely token
+            probs = probs * keep
+            probs = probs / probs.sum()
+        choice = torch.multinomial(probs, 1, generator=generator)
+        return int(indices[choice])
+    logits = logits / params.temperature
     probs = torch.softmax(logits, dim=-1)
     if params.top_p is not None and params.top_p < 1.0:
         ordered, order = probs.sort(descending=True)
@@ -821,10 +852,12 @@ class Engine:
             history = drop_oldest_exchange(history)
 
         prompt_tokens = total_tokens
+        t_pre_start = time.perf_counter()
         if active_rgb:
             decoding = self._start_decoding_mtmd(active_prompt, active_rgb, query_text, use_memory)
         else:
             decoding = self._start_decoding(input_ids, query_text, use_memory)
+        t_pre_end = time.perf_counter()
         yield {"type": "start", "memory_used": use_memory, "memory_chunks": chunks_read if use_memory else 0}
 
         generator = None
@@ -840,7 +873,7 @@ class Engine:
             if cancelled():
                 finish = "cancelled"
                 break
-            token = sample_token(decoding.next_logits(), params, generator)
+            token = decoding.next_token(params, generator)
             steps += 1
             if token in self.stop_ids:
                 finish = "stop"
@@ -861,11 +894,13 @@ class Engine:
                     break
                 # Text is released once it can no longer change: not the tail a stop string could still
                 # complete, and not a trailing half of a multi-byte character.
-                safe = min(len(text) - holdback, len(text.rstrip("�")))
+                safe = min(len(text) - holdback, len(text.rstrip("\ufffd")))
                 if safe > len(sent) and text.startswith(sent):
                     yield {"type": "delta", "text": text[len(sent) : safe]}
                     sent = text[:safe]
             decoding.push(token)
+
+        t_gen_end = time.perf_counter()
 
         # The reply is exactly what a streaming client received, so the copy written to memory and the copy
         # the client sends back next turn are the same text.
@@ -879,6 +914,30 @@ class Engine:
 
         if write_memory and finish in ("stop", "length") and reply and plain_question:
             stored += self.remember_exchange(plain_question, reply)
+        if not reply:
+            print(
+                f"[Warning] Empty reply (finish={finish}, steps={steps}, in_thought={in_thought}, "
+                f"prompt_tokens={prompt_tokens})",
+                file=sys.stderr,
+                flush=True,
+            )
+
+        pre_s = max(t_pre_end - t_pre_start, 1e-6)
+        gen_s = max(t_gen_end - t_pre_end, 1e-6)
+        gen_tokens = steps
+        timings = {
+            "prefill_tokens": prompt_tokens,
+            "prefill_s": pre_s,
+            "prefill_tok_s": prompt_tokens / pre_s,
+            "gen_tokens": gen_tokens,
+            "gen_s": gen_s,
+            "gen_tok_s": (gen_tokens / gen_s) if gen_tokens > 0 else 0.0,
+        }
+        print(
+            f"[Perf] pre={timings['prefill_tokens']} tok in {timings['prefill_s']:.2f}s ({timings['prefill_tok_s']:.1f} tok/s) | "
+            f"gen={timings['gen_tokens']} tok in {timings['gen_s']:.2f}s ({timings['gen_tok_s']:.1f} tok/s)",
+            flush=True,
+        )
         yield {
             "type": "done",
             "text": reply,

@@ -386,6 +386,60 @@ def register_backends(folder: Path) -> list[str]:
         pass
     return devices
 
+def sample_logits_array(
+    logits: np.ndarray,
+    temperature: float | None,
+    top_p: float | None,
+    top_k: int | None,
+    rng: np.random.Generator,
+) -> int:
+    """Greedy at temperature 0, otherwise temperature, top-k and nucleus sampling on a 1D logits view."""
+    if temperature is None or temperature <= 1e-5:
+        return int(np.argmax(logits))
+    temp = float(temperature)
+    mx = float(np.max(logits))
+    if not np.isfinite(mx):
+        return int(np.nanargmax(logits))
+
+    # Tokens more than 18 * temp below max have exp(-18) < 1.6e-8 relative probability;
+    # filtering them first avoids sorting or partitioning all 262k entries on CPU.
+    cand = np.flatnonzero(logits >= (mx - 18.0 * temp))
+    if cand.size == 0:
+        return int(np.argmax(logits))
+
+    if top_k and 0 < int(top_k) < cand.size:
+        k = int(top_k)
+        sub = logits[cand]
+        top_local = np.argpartition(sub, -k)[-k:]
+        idx = cand[top_local]
+        vals = sub[top_local]
+    else:
+        idx = cand
+        vals = logits[cand]
+
+    order = np.argsort(vals)[::-1]
+    idx = idx[order]
+    vals = vals[order]
+
+    scaled = (vals.astype(np.float64) - float(vals[0])) / temp
+    probs = np.exp(scaled)
+    total = probs.sum()
+    if not np.isfinite(total) or total <= 0.0:
+        return int(idx[0])
+    probs /= total
+
+    if top_p is not None and top_p < 1.0:
+        cdf = np.cumsum(probs)
+        keep = (cdf - probs) < float(top_p)  # always keeps the most likely token
+        probs = probs * keep
+        probs /= probs.sum()
+
+    cdf = np.cumsum(probs)
+    pos = int(np.searchsorted(cdf, rng.random(), side="right"))
+    if pos >= idx.size:
+        pos = idx.size - 1
+    return int(idx[pos])
+
 
 class LlamaDecoder:
     def __init__(
@@ -543,6 +597,13 @@ class LlamaDecoder:
         context_params = L.llama_context_default_params()
         context_params.n_ctx = int(n_ctx)
         context_params.n_batch = int(n_batch)
+        if n_ubatch is not None:
+            context_params.n_ubatch = int(n_ubatch)
+        elif mmproj:
+            # Non-causal vision models (Gemma 4) require n_ubatch >= image chunk tokens.
+            context_params.n_ubatch = int(n_batch)
+        if hasattr(context_params, "swa_full"):
+            context_params.swa_full = False
         if n_threads:
             context_params.n_threads = int(n_threads)
             context_params.n_threads_batch = int(n_threads)
@@ -557,6 +618,7 @@ class LlamaDecoder:
         self.n_embd_inp = int(width(self.model)) if width else self.n_embd
         self.n_vocab = int(L.llama_vocab_n_tokens(L.llama_model_get_vocab(self.model)))
         self.n_past = 0
+        self._rng = np.random.default_rng()
         self.name = gguf.name
         n_ubatch_fn = getattr(L, "llama_n_ubatch", None)
         self.n_ubatch = int(n_ubatch_fn(self.ctx)) if n_ubatch_fn else int(context_params.n_ubatch)
@@ -819,7 +881,7 @@ class LlamaDecoder:
             for bm in bitmaps:
                 lib.mtmd_bitmap_free(bm)
 
-    def start(self, segments: list[tuple[str, object]]) -> None:
+    def start(self, segments: list[tuple[str, object]], return_logits: bool = True) -> None:
         """Forget the previous request and process ("tokens", ids), ("vectors", array), and ("mtmd", (text, images))."""
         L = self.L
         L.llama_memory_clear(L.llama_get_memory(self.ctx), True)
@@ -850,6 +912,43 @@ class LlamaDecoder:
         if not pointer:
             raise RuntimeError("llama.cpp returned no logits.")
         return np.ctypeslib.as_array(pointer, shape=(self.n_vocab,)).copy()
+
+    def sample_next(
+        self,
+        temperature: float | None = 0.7,
+        top_p: float | None = 0.95,
+        top_k: int | None = 64,
+        seed: int | None = None,
+        reset_rng: bool = False,
+    ) -> int:
+        """Sample the next token directly from llama.cpp's logits buffer without copying."""
+        if reset_rng:
+            self._rng = np.random.default_rng(int(seed)) if seed is not None else np.random.default_rng()
+        pointer = self.L.llama_get_logits_ith(self.ctx, -1)
+        if not pointer:
+            raise RuntimeError("llama.cpp returned no logits.")
+        view = np.ctypeslib.as_array(pointer, shape=(self.n_vocab,))
+        return sample_logits_array(view, temperature, top_p, top_k, self._rng)
+
+    def step_sample(
+        self,
+        token: int | None,
+        temperature: float | None = 0.7,
+        top_p: float | None = 0.95,
+        top_k: int | None = 64,
+        seed: int | None = None,
+        reset_rng: bool = False,
+    ) -> int:
+        """Optionally push one token and sample the next token in a single call."""
+        if token is not None:
+            self.push(int(token))
+        return self.sample_next(
+            temperature=temperature,
+            top_p=top_p,
+            top_k=top_k,
+            seed=seed,
+            reset_rng=reset_rng,
+        )
 
 
 class LlamaProcess:
@@ -902,7 +1001,7 @@ class LlamaProcess:
         if kind != "ready":
             raise SystemExit(detail)
         self.n_ctx, self.n_vocab = int(detail["n_ctx"]), int(detail["n_vocab"])
-        self.n_ubatch = int(detail.get("n_ubatch", 512))
+        self.n_ubatch = int(detail.get("n_ubatch", 1120))
         self.n_embd, self.n_embd_inp = int(detail["n_embd"]), int(detail["n_embd_inp"])
         self.gpu, self.name = bool(detail["gpu"]), str(detail["name"])
         self.has_vision = bool(detail.get("has_vision", False))
@@ -951,7 +1050,7 @@ class LlamaProcess:
                 f"The llama.cpp process is no longer running (exit code {self.process.poll()}). Restart the server."
             ) from None
 
-    def start(self, segments: list[tuple[str, object]]) -> None:
+    def start(self, segments: list[tuple[str, object]], return_logits: bool = True) -> None:
         prepared = []
         for kind, value in segments:
             if kind == "tokens":
@@ -962,10 +1061,57 @@ class LlamaProcess:
                 prepared.append((kind, value))
             else:
                 raise RuntimeError(f"Unknown decoder segment kind: {kind!r}")
-        self._step(("start", prepared))
+        if return_logits:
+            self._step(("start", prepared))
+            return
+        try:
+            self.connection.send(("start_no_logits", prepared))
+            kind, detail = self.connection.recv()
+            if kind == "bad_request":
+                raise BadRequest(detail)
+            if kind != "ok_no_logits":
+                raise RuntimeError(detail)
+            self.n_past = int(detail)
+        except (EOFError, OSError):
+            raise RuntimeError(
+                f"The llama.cpp process is no longer running (exit code {self.process.poll()}). Restart the server."
+            ) from None
 
     def push(self, token: int) -> None:
         self._step(("push", int(token)))
+
+    def step_sample(
+        self,
+        token: int | None,
+        temperature: float | None = 0.7,
+        top_p: float | None = 0.95,
+        top_k: int | None = 64,
+        seed: int | None = None,
+        reset_rng: bool = False,
+    ) -> int:
+        """Optionally push one token and sample the next token inside the worker process."""
+        try:
+            payload = (
+                int(token) if token is not None else None,
+                temperature,
+                top_p,
+                top_k,
+                seed,
+                bool(reset_rng),
+            )
+            self.connection.send(("step_sample", payload))
+            kind, detail = self.connection.recv()
+            if kind == "bad_request":
+                raise BadRequest(detail)
+            if kind != "token":
+                raise RuntimeError(detail)
+            n_past, sampled = detail
+            self.n_past = int(n_past)
+            return int(sampled)
+        except (EOFError, OSError):
+            raise RuntimeError(
+                f"The llama.cpp process is no longer running (exit code {self.process.poll()}). Restart the server."
+            ) from None
 
     def logits(self) -> np.ndarray:
         """Next-token logits after the last position processed (a copy)."""

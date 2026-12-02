@@ -23,6 +23,7 @@ def main() -> None:
     connection = Client(address, authkey=bytes.fromhex(os.environ.pop("MEMORILLA_WORKER_KEY")))
     settings = connection.recv()
     try:
+        os.environ.setdefault("ROCBLAS_USE_HIPBLASLT", "1")
         decoder = LlamaDecoder(**settings)
     except SystemExit as stop:
         connection.send(("error", str(stop)))
@@ -56,6 +57,22 @@ def main() -> None:
             if kind == "count_mtmd":
                 text, image_sizes = message[1]
                 connection.send(("count", decoder.count_mtmd(text, image_sizes)))
+                continue
+            if kind == "start_no_logits":
+                decoder.start(message[1])
+                connection.send(("ok_no_logits", decoder.n_past))
+                continue
+            if kind == "step_sample":
+                token, temperature, top_p, top_k, seed, reset_rng = message[1]
+                sampled = decoder.step_sample(
+                    token,
+                    temperature=temperature,
+                    top_p=top_p,
+                    top_k=top_k,
+                    seed=seed,
+                    reset_rng=reset_rng,
+                )
+                connection.send(("token", (decoder.n_past, sampled)))
                 continue
             if kind == "start":
                 decoder.start(message[1])
